@@ -1,0 +1,7 @@
+{
+    "num_samples": 200,
+    "num_scores": 200,
+    "timeout_samples": 0,
+    "empty_samples": 7,
+    "acc": 68.0
+}

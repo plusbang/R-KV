@@ -21,7 +21,15 @@
 ### Install Dependencies
 Use the following command to install the minimal required dependencies:
 ```bash
+conda create -n binbin-rkv python=3.11
+conda activate binbin-rkv
 pip install -r requirements.txt
+pip install torch==2.7.1 torchvision torchaudio
+pip install https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.2/flash_attn-2.8.2+cu12torch2.7cxx11abiTRUE-cp311-cp311-linux_x86_64.whl
+pip install accelerate autoawq
+pip install optimum
+# pip install auto-gptq --no-build-isolation
+pip install gptqmodel
 ```
 
 ### Install FlashAttention
@@ -59,6 +67,23 @@ Or you could use the code scripts:
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0
+# 一半以上的问题只用 16384 tokens 无法生成完
+python3 ./run_math.py --dataset_path ./data/aime24.jsonl --save_path ./outputs/full_kv_output.jsonl --model_path "/mnt/disk2/DeepSeek-R1-Distill-Llama-8B" --max_length 16484 --eval_batch_size 1 --method "fullkv"
+
+python3 ./run_math.py --dataset_path ./data/math.jsonl --save_path ./outputs/math_full_kv_output.jsonl --model_path "/mnt/disk2/DeepSeek-R1-Distill-Llama-8B" --max_length 16484 --eval_batch_size 1 --method "fullkv"
+
+# full kV 的输出也非常奇怪...改写了template -> qwen3_run_math.py
+python3 ./run_math.py --dataset_path ./data/math.jsonl --save_path ./outputs/qwen3/math_full_kv_output.jsonl --model_path "/mnt/disk1/Qwen3-8B" --max_length 16484 --eval_batch_size 1 --method "fullkv"
+
+CUDA_VISIBLE_DEVICES=1 python3 ./qwen3_run_math.py --dataset_path ./data/math.jsonl --save_path ./outputs/qwen3/math_full_kv_output.jsonl --model_path "/mnt/disk1/Qwen3-8B" --max_length 16484 --eval_batch_size 1 --method "fullkv"
+
+python3 ./run_math.py --dataset_path ./data/math.jsonl --save_path ./outputs/r1-llama/math_r_kv_output.jsonl --model_path "/mnt/disk2/DeepSeek-R1-Distill-Llama-8B" --max_length 16484 --eval_batch_size 1 --method "rkv" --kv_budget 500 --window_size 8 --mix_lambda 0.1 --attn_implementation "sdpa"
+
+python3 ./qwen3_run_math.py --dataset_path ./data/math.jsonl --save_path ./outputs/qwen3/math_r_kv_output.jsonl --model_path "/mnt/disk1/Qwen3-8B" --max_length 16484 --eval_batch_size 1 --method "rkv" --kv_budget 500 --window_size 8 --mix_lambda 0.1 --attn_implementation "sdpa"
+
+CUDA_VISIBLE_DEVICES=1 python3 ./qwen3_run_math.py --dataset_path ./data/math.jsonl --save_path ./outputs/qwen3/960_math_r_kv_output.jsonl --model_path "/mnt/disk1/Qwen3-8B" --max_length 16484 --eval_batch_size 1 --method "rkv" --kv_budget 960 --window_size 8 --mix_lambda 0.1 --attn_implementation "sdpa"
+
+CUDA_VISIBLE_DEVICES=1 python3 ./run_mmlu_pro.py --dataset_path ./data/mmlu_pro.jsonl --save_path ./outputs/qwen3/mmlu_pro_full_kv_output.jsonl --model_path "/mnt/disk1/Qwen3-8B" --max_length 16484 --eval_batch_size 1 --method "fullkv"
 
 python3 ./run_math.py \
 --dataset_path ./data/aime24.jsonl \
@@ -74,6 +99,9 @@ python3 ./run_math.py \
 To evaluate benchmark results, simply run:
 ```bash
 bash examples/eval.sh
+
+pip install pebble latex2sympy2 word2number timeout_decorator
+CUDA_VISIBLE_DEVICES=1 python evaluation/eval_math.py --exp_name "evaluation" --output_dir "./results" --base_dir "./results" --dataset math
 ```
 The results will be saved in the `outputs` directory.
 

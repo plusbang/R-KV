@@ -1,0 +1,34 @@
+model_path = "/mnt/disk2/DeepSeek-R1-Distill-Llama-8B"
+
+# enable R-KV
+# ====== build compression config ======
+compression_config = {
+    "method": "rkv",
+    "method_config": {
+        "budget": 500,
+        "window_size": 8,
+        "mix_lambda": 0.1,
+        "retain_ratio": 0.2,
+        "retain_direction": "last",
+    },
+    "compression": None,
+    "update_kv": True
+}
+model_config = {
+    "divide_method": "step_length",
+    "divide_length": 128,
+    "compression_content": "all",
+}
+
+2025/08/08 15:56:41.269, 16213
+2025/08/08 15:56:42.300, 50
+after loading model -- 15771 MB
+
+===input length: 395, total output length: 15989, time cost: 304.6309702396393 s
+
+# full KV
+2025/08/08 16:07:06.581, 23281
+2025/08/08 16:07:07.604, 50
+after loading model -- 15771 MB
+
+===input length: 395, total output length: 15989, time cost: 349.81378412246704 s

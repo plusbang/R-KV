@@ -1,0 +1,5 @@
+Dataset,Accuracy
+./results/aime/moe_aime_full_kv_output.jsonl,76.7
+./results/aime/moe_aime_offload_kv_output.jsonl,63.3
+./results/aime/moe_aime_r_kv_output.jsonl,63.3
+./results/aime/moe_aime_snapkv_output.jsonl,56.7

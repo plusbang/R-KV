@@ -35,6 +35,7 @@ def evaluate(
     # parse gt
     for sample in samples:
         sample["gt_cot"], sample["gt"] = parse_ground_truth(sample, data_name)
+        del sample["solution"], sample["gt_cot"]
     params = [
         (idx, pred, sample["gt"])
         for idx, sample in enumerate(samples)

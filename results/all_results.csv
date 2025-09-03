@@ -1,0 +1,12 @@
+Dataset,Accuracy
+./results/qwen3_1332_math_r_kv_output.jsonl,79.5
+./results/qwen3_2062_math_r_kv_output.jsonl,85.0
+./results/qwen3_2062_math_snapkv_output.jsonl,89.0
+./results/qwen3_32K_2062_math_r_kv_output.jsonl,32.1
+./results/qwen3_600_math_r_kv_output.jsonl,68.0
+./results/qwen3_960_math_r_kv_output.jsonl,74.5
+./results/qwen3_math_full_kv_output.jsonl,93.0
+./results/qwen3_math_r_kv_output.jsonl,64.0
+./results/r1_llama_math_full_kv_output.jsonl,84.5
+./results/r1_llama_math_r_kv_output.jsonl,78.5
+./results/r1_llama_math_snapkv_output.jsonl,63.5

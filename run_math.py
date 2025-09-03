@@ -57,13 +57,15 @@ def main(args):
 
 
     for i in tqdm(range(0, len(prompts), args.eval_batch_size)):
+        if i >= 200:
+            continue
         batch_prompts = prompts[i : i + args.eval_batch_size]
         tokenized_prompts = tokenizer(
             batch_prompts,
             padding="longest",
             return_tensors="pt",
             add_special_tokens=True,
-        ).to("cuda")
+        ).to(model.device)
 
         prefill_lengths = tokenized_prompts["attention_mask"].sum(dim=1).tolist()
 

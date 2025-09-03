@@ -62,16 +62,16 @@ def is_multi_choice(answer):
     return True
 
 
-def main(data_name, args):
+def main(data_name, args, json_file):
     """
     Process and evaluate a single JSON file
     data_name is the math dataset name (here using JSON filename without extension)
     """
     examples, processed_samples = prepare_data(data_name, args)
     print("=" * 50)
-    print("data:", data_name, " ,remain samples:", len(examples))
-    if len(examples) > 0:
-        print(examples[0])
+    print("evaluate:", json_file, "data:", data_name, " ,remain samples:", len(examples))
+    # if len(examples) > 0:
+    #     print(examples[0])
 
     # Initialize python executor, determine answer retrieval method based on prompt_type
     if "pal" in args.prompt_type:
@@ -102,9 +102,12 @@ def main(data_name, args):
 
         sample = {
             "idx": idx,
-            "question": example["question"],
-            "gt_cot": gt_cot,
+            # "question": example["question"],
+            # "gt_cot": gt_cot,
             "gt": gt_ans,
+            "output_tokens": example["output_tokens"],
+            # "exceed_max_length": example["total_tokens"] == 16484
+            "exceed_max_length": example["total_tokens"] == 32768
         }
 
         for key in [
@@ -161,7 +164,7 @@ def main(data_name, args):
                 preds[j] = "".join(
                     [c for c in preds[j] if c in ["A", "B", "C", "D", "E"]]
                 )
-        sample.update({"code": code, "pred": preds, "report": reports})
+        sample.update({"pred": preds, "report": reports})
         all_samples.append(sample)
 
     all_samples.extend(processed_samples)
@@ -176,9 +179,10 @@ def main(data_name, args):
     out_dir = os.path.join(args.output_dir, args.exp_name, data_name)
     os.makedirs(out_dir, exist_ok=True)
     # Here using size-method as part of the filename, can be adjusted as needed
+    test_case = json_file.split("/")[-1][:-13]
     out_file = os.path.join(
         out_dir,
-        f"{getattr(args, 'size', 'default')}-{getattr(args, 'method', 'default')}_math_eval.jsonl",
+        f"{test_case}_math_eval.jsonl",
     )
     save_jsonl(all_samples, out_file)
 
@@ -219,7 +223,7 @@ def main_all(args):
         args.method = dataset
         print(f"Processing: dataset={dataset} from file {json_file}")
         # try:
-        result_json = main(dataset, args)
+        result_json = main(dataset, args, json_file)
         # except Exception as e:
         #     print(f"Error processing {json_file}: {e}")
         #     continue
