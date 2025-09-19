@@ -15,6 +15,12 @@ from transformers.cache_utils import Cache
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.modeling_outputs import CausalLMOutputWithPast, BaseModelOutputWithPast
 from transformers.modeling_flash_attention_utils import FlashAttentionKwargs
+import sdpa_kernels
+# import time
+# global overhead
+# global count
+# overhead = 0
+# count = 0
 
 from .compression import (
     R1KV,
@@ -420,12 +426,60 @@ def Qwen3Attention_forward(
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
 
-    query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
-    key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
-    value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+    bsz, q_len, _ = hidden_states.size()
+        
+    ## trial -- merge qkv
+    if q_len == 1:
+        # if getattr(self, "qkv_qweight", None) is None:
+            # qkv_qweight = torch.cat((self.q_proj.qweight, self.k_proj.qweight, self.v_proj.qweight), -2)
+            # esimd_qkv_scales = torch.cat((self.q_proj.esimd_scales, self.k_proj.esimd_scales, self.v_proj.esimd_scales), -2)
+            # qkv_bias = torch.cat((self.q_proj.bias, self.k_proj.bias, self.v_proj.bias), -1)
+            
+            # self.register_buffer("qkv_qweight", qkv_qweight, persistent=False)
+            # self.register_buffer("esimd_qkv_scales", esimd_qkv_scales, persistent=False)
+            # self.register_buffer("qkv_bias", qkv_bias, persistent=False)
+
+        if getattr(self, "query_states", None) is None:
+            query_states = torch.zeros(1, 1, self.config.num_attention_heads * self.head_dim, dtype=hidden_states.dtype, device=hidden_states.device)
+            key_states = torch.zeros(1, 1, self.config.num_key_value_heads * self.head_dim, dtype=hidden_states.dtype, device=hidden_states.device)
+            value_states = torch.zeros(1, 1, self.config.num_key_value_heads * self.head_dim, dtype=hidden_states.dtype, device=hidden_states.device)
+            self.register_buffer("query_states", query_states, persistent=False)
+            self.register_buffer("key_states", key_states, persistent=False)
+            self.register_buffer("value_states", value_states, persistent=False)
+
+        block_size = self.qkv_proj.blocksize
+        torch.ops.torch_ipex.esimd_kernel_uni(
+            hidden_states, self.qkv_proj.qweight, self.qkv_proj.esimd_scales, self.qkv_proj.bias, self.query_states, self.key_states,
+            self.value_states, self.value_states, self.value_states, self.value_states,  # in weight scale  zp   out
+            2050, block_size, q_len,
+            self.config.num_attention_heads * self.head_dim, self.config.num_key_value_heads * self.head_dim, self.config.num_key_value_heads * self.head_dim, self.config.hidden_size, 
+            0, 0, 0, # block size   m nq nk nv k
+            1.0, 1.0, 1.0, 1.0, 1.0)
+
+        query_states = self.query_states.view(hidden_shape)
+        key_states =self.key_states.view(hidden_shape)
+
+        torch.ops.torch_ipex.esimd_kernel_uni(
+            self.q_norm.weight, self.k_norm.weight, query_states, key_states, query_states, key_states,
+            key_states, key_states, key_states, key_states,  # weight, hidden_states
+            2008, key_states.shape[-1], query_states.shape[-2], key_states.shape[-2], 0, 0, 0, 0, 0, 0, # hidden size
+            self.q_norm.variance_epsilon, self.k_norm.variance_epsilon, 1.0, 1.0, 1.0)   # self.variance_epsilon
+
+        query_states = query_states.transpose(1, 2)
+        key_states = key_states.transpose(1, 2)
+        value_states = self.value_states.view(hidden_shape).transpose(1, 2)
+    else:
+        qkv = self.qkv_proj(hidden_states)
+        qkv = qkv.view(hidden_shape)
+        qkv = qkv.transpose(1, 2)
+        query_states, key_states, value_states = qkv.split([self.config.num_attention_heads,
+                                                            self.config.num_key_value_heads,
+                                                            self.config.num_key_value_heads], dim=1)
+        query_states = self.q_norm(query_states)
+        key_states = self.k_norm(key_states)
 
     cos, sin = position_embeddings
-    query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+    sdpa_kernels.rotary_half_with_cache_inplaced(query_states, key_states, cos, sin)
 
 
     if past_key_value is not None:
@@ -482,11 +536,19 @@ def Qwen3Attention_forward(
                 cache_kwargs,
             )
 
+            # st = time.perf_counter()
             key_states_compress, value_states_compress = self.kv_cluster.update_kv(
                 key_states,
                 cached_queries,  # Use cached queries instead of current query
                 value_states,
             )
+            # end = time.perf_counter()
+            # if key_states.shape[-2] >= self.kv_cluster.budget and self.layer_idx == 0:
+            #     global overhead
+            #     global count
+            #     overhead += end - st
+            #     count += 1
+            #     print(f"here avg overhead: {overhead/count} s, count is {count}, current whole overhead is {overhead}")
 
             past_key_value.key_cache[self.layer_idx] = key_states_compress
             past_key_value.value_cache[self.layer_idx] = value_states_compress
@@ -577,14 +639,16 @@ def CausalLM_forward(
         **kwargs,
     )
 
-    hidden_states = outputs[0]
+    hidden_states = outputs.last_hidden_state
     # Only compute necessary logits, and do not upcast them to float if we are not computing the loss
-    slice_indices = (
-        slice(-logits_to_keep, None)
-        if isinstance(logits_to_keep, int)
-        else logits_to_keep
-    )
-    logits = self.lm_head(hidden_states[:, slice_indices, :])
+    slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+    # logits = self.lm_head(hidden_states[:, slice_indices, :])
+
+    # logits = torch.ops.torch_ipex.mm_esimd_int4(
+    #             hidden_states[:, slice_indices, :], self.lm_head_qweight, self.lm_head_qscale, self.lm_head_zero_points, 32
+    #         )
+    # logits = torch.randn((1, 1, 151936), dtype=torch.float16, device="xpu")
+    logits = sdpa_kernels.mm_int4(hidden_states[:, slice_indices, :].reshape(1, -1), self.lm_head_qweight, self.lm_head_qscale).reshape(1, 1, -1)
 
     # =============== Step-level Compression logic start ===============
     # assume non-batch input, shape: [1, logits_to_keep, vocab_size]

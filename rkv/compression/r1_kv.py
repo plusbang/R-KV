@@ -3,6 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import cal_similarity, compute_attention_scores
+# import time
 
 
 class R1KV:
@@ -46,7 +47,16 @@ class R1KV:
         if kv_cache_len < self.budget:
             return key_states, value_states
         else:
+            # torch.xpu.synchronize()
+            # st1 = time.perf_counter()
+            # if kv_cache_len == self.budget + 128:
+            #     torch.save(query_states, "dump_actual_query_states.pt")
+            #     torch.save(key_states, "dump_actual_key_states.pt")
+            #     torch.save(value_states, "dump_actual_value_states.pt")
+            #     breakpoint()
             attn_weights = compute_attention_scores(query_states, key_states)
+            # torch.xpu.synchronize()
+            # st2 = time.perf_counter()
 
             attn_weights_sum = (
                 nn.functional.softmax(
@@ -66,12 +76,16 @@ class R1KV:
                 stride=1,
             )
 
+            # torch.xpu.synchronize()
+            # st3 = time.perf_counter()
             similarity_cos = cal_similarity(
                 key_states,
                 retain_ratio=self.retain_ratio,
                 retain_direction=self.retain_direction,
             )[:, : -self.window_size]
 
+            # torch.xpu.synchronize()
+            # st4 = time.perf_counter()
             final_score = attn_cache * self.mix_lambda - similarity_cos * (
                 1 - self.mix_lambda
             )
@@ -80,6 +94,8 @@ class R1KV:
 
             # shape: (bsz, num_kv_heads, budget - window_size)
             indices = final_score.topk(self.budget - self.window_size, dim=-1).indices
+            # torch.xpu.synchronize()
+            # st5 = time.perf_counter()
 
             #####################################################
             ###### Store evicted token indices start ############
@@ -177,4 +193,7 @@ class R1KV:
             v_cur = value_states[:, :, -self.window_size :, :]
             key_states = torch.cat([k_past_compress, k_cur], dim=2)
             value_states = torch.cat([v_past_compress, v_cur], dim=2)
+            # torch.xpu.synchronize()
+            # st6 = time.perf_counter()
+            # print(f"debug info 1 - Time cost: st2-st1, {st2-st1} s + st3-st2, {st3-st2} s + st4-st3, {st4-st3} s + st5-st4, {st5-st4} s + st6-st5, {st6-st5} s")
             return key_states, value_states

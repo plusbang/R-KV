@@ -1,5 +1,6 @@
 import math
 import torch
+import time
 
 
 #################################################################
@@ -54,33 +55,51 @@ def cal_similarity(
     for h in range(num_heads):
         similarity_cos[h].fill_diagonal_(0.0)
 
+    torch.xpu.synchronize()
+    st1 = time.perf_counter()
     # shape: [num_heads, seq_len, seq_len]
     similarity_mask = similarity_cos > threshold
 
     seq_len = similarity_mask.size(-1)
     k = int(seq_len * retain_ratio)
 
-    indices = torch.where(
-        similarity_mask,
-        torch.arange(similarity_mask.size(-1), device=similarity_mask.device),
-        torch.zeros_like(similarity_mask, dtype=torch.long),
-    )
-
     # find the last True index in each row
     if retain_direction == "last":
-        similarity_retain = torch.max(indices, dim=-1)[0]
+        mask_flip = torch.flip(similarity_mask, dims=[-1])
+        has_true  = similarity_mask.any(dim=-1)
+        idx_from_end = torch.argmax(mask_flip.to(torch.int8), dim=-1)
+        last_pos = (seq_len - 1) - idx_from_end
+        similarity_retain = torch.where(has_true, last_pos, torch.full_like(last_pos, -1))
 
     # find the first True index in each row
     elif retain_direction == "first":
-        similarity_retain = torch.min(indices, dim=-1)[0]
+        indices = torch.where(
+            similarity_mask,
+            torch.arange(similarity_mask.size(-1), device=similarity_mask.device),
+            torch.zeros_like(similarity_mask, dtype=torch.long),
+        )
+        similarity_retain = torch.topk(indices, k=k, dim=-1)[0][:, :, 0]
 
     # keep the last_percent% elements
     elif retain_direction == "last_percent":
+        indices = torch.where(
+            similarity_mask,
+            torch.arange(similarity_mask.size(-1), device=similarity_mask.device),
+            torch.zeros_like(similarity_mask, dtype=torch.long),
+        )
         similarity_retain = torch.topk(indices, k=k, dim=-1)[0][:, :, 0]
 
     # keep the first_percent% elements
     elif retain_direction == "first_percent":
+        indices = torch.where(
+            similarity_mask,
+            torch.arange(similarity_mask.size(-1), device=similarity_mask.device),
+            torch.zeros_like(similarity_mask, dtype=torch.long),
+        )
         similarity_retain = torch.topk(indices, k=k, dim=-1, largest=False)[0][:, :, -1]
+    torch.xpu.synchronize()
+    st2 = time.perf_counter()
+    print(f"here cost {st2-st1}s")
 
     # create indices for zeroing
     batch_idx = (
