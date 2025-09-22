@@ -1,6 +1,65 @@
 import math
 import torch
-import time
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def similarity_retain_last_kernel(
+    similarity_cos_ptr,
+    similarity_retain_ptr,
+    kv_head: tl.constexpr,
+    seq_length: tl.constexpr,
+    stride_h, stride_i, stride_j,
+    threshold,
+    BLOCK: tl.constexpr
+):
+    pid_h = tl.program_id(0)
+    pid_i = tl.program_id(1)
+    if (pid_h >= kv_head) or (pid_i >= seq_length):
+        return
+
+    row_base = similarity_cos_ptr + pid_h * stride_h + pid_i * stride_i
+    start_col = 0
+
+    result = tl.full((), 0, dtype=tl.int32)
+    col = ((seq_length - 1) // BLOCK) * BLOCK
+
+    while col >= start_col:
+        offs = col + tl.arange(0, BLOCK)
+        valid = (offs >= 0) & (offs < seq_length)
+        vals = tl.load(row_base + offs * stride_j, mask=valid, other=-float('inf'))
+
+        hit = vals > threshold
+
+        pos = offs.to(tl.int32)
+        pos_masked = tl.where(hit, pos, -1)
+        local_max = tl.max(pos_masked, axis=0)
+
+        need_update = result <= 0
+        has_block = local_max >= 0
+        result = tl.where(need_update & has_block, local_max, result)
+
+        col -= BLOCK
+
+    tl.store(similarity_retain_ptr + pid_h * seq_length + pid_i, result)
+
+
+def triton_similarity_retain_last(similarity_cos: torch.Tensor,
+                                  threshold: float):
+    BLOCK_SIZE = 128
+    kv_head, seq_length, _ = similarity_cos.shape
+    similarity_retain = torch.empty((kv_head, seq_length),
+                                    dtype=torch.int32, device=similarity_cos.device)
+
+    grid = (kv_head, seq_length)
+    similarity_retain_last_kernel[grid](
+        similarity_cos, similarity_retain,
+        kv_head, seq_length,
+        similarity_cos.stride(0), similarity_cos.stride(1), similarity_cos.stride(2),
+        threshold, BLOCK_SIZE
+    )
+    return similarity_retain
 
 
 #################################################################
@@ -55,51 +114,28 @@ def cal_similarity(
     for h in range(num_heads):
         similarity_cos[h].fill_diagonal_(0.0)
 
-    torch.xpu.synchronize()
-    st1 = time.perf_counter()
     # shape: [num_heads, seq_len, seq_len]
-    similarity_mask = similarity_cos > threshold
-
-    seq_len = similarity_mask.size(-1)
-    k = int(seq_len * retain_ratio)
-
-    # find the last True index in each row
     if retain_direction == "last":
-        mask_flip = torch.flip(similarity_mask, dims=[-1])
-        has_true  = similarity_mask.any(dim=-1)
-        idx_from_end = torch.argmax(mask_flip.to(torch.int8), dim=-1)
-        last_pos = (seq_len - 1) - idx_from_end
-        similarity_retain = torch.where(has_true, last_pos, torch.full_like(last_pos, -1))
-
-    # find the first True index in each row
-    elif retain_direction == "first":
+        similarity_retain = triton_similarity_retain_last(similarity_cos, threshold)
+    else:
+        similarity_mask = similarity_cos > threshold
+        seq_len = similarity_mask.size(-1)
+        k = int(seq_len * retain_ratio)
         indices = torch.where(
             similarity_mask,
             torch.arange(similarity_mask.size(-1), device=similarity_mask.device),
             torch.zeros_like(similarity_mask, dtype=torch.long),
         )
-        similarity_retain = torch.topk(indices, k=k, dim=-1)[0][:, :, 0]
+        if retain_direction == "first":
+            similarity_retain = torch.topk(indices, k=k, dim=-1)[0][:, :, 0]
 
-    # keep the last_percent% elements
-    elif retain_direction == "last_percent":
-        indices = torch.where(
-            similarity_mask,
-            torch.arange(similarity_mask.size(-1), device=similarity_mask.device),
-            torch.zeros_like(similarity_mask, dtype=torch.long),
-        )
-        similarity_retain = torch.topk(indices, k=k, dim=-1)[0][:, :, 0]
+        # keep the last_percent% elements
+        elif retain_direction == "last_percent":
+            similarity_retain = torch.topk(indices, k=k, dim=-1)[0][:, :, 0]
 
-    # keep the first_percent% elements
-    elif retain_direction == "first_percent":
-        indices = torch.where(
-            similarity_mask,
-            torch.arange(similarity_mask.size(-1), device=similarity_mask.device),
-            torch.zeros_like(similarity_mask, dtype=torch.long),
-        )
-        similarity_retain = torch.topk(indices, k=k, dim=-1, largest=False)[0][:, :, -1]
-    torch.xpu.synchronize()
-    st2 = time.perf_counter()
-    print(f"here cost {st2-st1}s")
+        # keep the first_percent% elements
+        elif retain_direction == "first_percent":
+            similarity_retain = torch.topk(indices, k=k, dim=-1, largest=False)[0][:, :, -1]
 
     # create indices for zeroing
     batch_idx = (
