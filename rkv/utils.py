@@ -1,13 +1,13 @@
 import math
 import torch
+# import time
 import triton
 import triton.language as tl
 
 
 @triton.jit
-def similarity_retain_last_kernel(
+def similarity_retain_last_zero_kernel(
     similarity_cos_ptr,
-    similarity_retain_ptr,
     kv_head: tl.constexpr,
     seq_length: tl.constexpr,
     stride_h, stride_i, stride_j,
@@ -42,24 +42,24 @@ def similarity_retain_last_kernel(
 
         col -= BLOCK
 
-    tl.store(similarity_retain_ptr + pid_h * seq_length + pid_i, result)
+    if result >= 0:
+        target_offset = row_base + result * stride_j
+        tl.store(target_offset, 0.0)
 
 
-def triton_similarity_retain_last(similarity_cos: torch.Tensor,
-                                  threshold: float):
+def triton_similarity_retain_last_zero(similarity_cos: torch.Tensor,
+                                       threshold: float):
     BLOCK_SIZE = 128
     kv_head, seq_length, _ = similarity_cos.shape
-    similarity_retain = torch.empty((kv_head, seq_length),
-                                    dtype=torch.int32, device=similarity_cos.device)
 
     grid = (kv_head, seq_length)
-    similarity_retain_last_kernel[grid](
-        similarity_cos, similarity_retain,
+    similarity_retain_last_zero_kernel[grid](
+        similarity_cos,
         kv_head, seq_length,
         similarity_cos.stride(0), similarity_cos.stride(1), similarity_cos.stride(2),
         threshold, BLOCK_SIZE
     )
-    return similarity_retain
+    return
 
 
 #################################################################
@@ -76,6 +76,8 @@ def compute_attention_scores(query_states, key_states, pooling="max"):
         ) / math.sqrt(head_dim)
     else:
         # shape: [batch_size, kv_heads, query_group_size, q_len, head_dim]
+        # torch.xpu.synchronize()
+        # st1 = time.perf_counter()
         query_states = query_states.view(
             batch_size, kv_heads, query_group_size, q_len, head_dim
         )
@@ -87,6 +89,8 @@ def compute_attention_scores(query_states, key_states, pooling="max"):
         attn_weights = torch.matmul(
             query_states, key_states.transpose(3, 4)
         ) / math.sqrt(head_dim)
+        # torch.xpu.synchronize()
+        # st2 = time.perf_counter()
 
         # apply pooling over query_group_size dimension
         if pooling == "mean":
@@ -95,6 +99,9 @@ def compute_attention_scores(query_states, key_states, pooling="max"):
             attn_weights = attn_weights.max(dim=2).values
         else:
             raise ValueError("Pooling method not supported")
+        # torch.xpu.synchronize()
+        # st3 = time.perf_counter()
+        # print(f"debug info 2 - Time cost: st2-st1, {st2-st1} s + st3-st2, {st3-st2} s")
 
     return attn_weights
 
@@ -105,18 +112,25 @@ def cal_similarity(
     retain_ratio=0.2,
     retain_direction="last",
 ):
+    # torch.xpu.synchronize()
+    # st1 = time.perf_counter()
     k = key_states[0]
     num_heads = k.shape[0]
 
     k_norm = k / (k.norm(dim=-1, keepdim=True) + 1e-8)
+    # # torch.xpu.synchronize()
+    # # st2 = time.perf_counter()
     similarity_cos = torch.matmul(k_norm, k_norm.transpose(-1, -2))
 
     for h in range(num_heads):
         similarity_cos[h].fill_diagonal_(0.0)
 
+    # torch.xpu.synchronize()
+    # st3 = time.perf_counter()
+
     # shape: [num_heads, seq_len, seq_len]
     if retain_direction == "last":
-        similarity_retain = triton_similarity_retain_last(similarity_cos, threshold)
+        triton_similarity_retain_last_zero(similarity_cos, threshold)
     else:
         similarity_mask = similarity_cos > threshold
         seq_len = similarity_mask.size(-1)
@@ -137,16 +151,24 @@ def cal_similarity(
         elif retain_direction == "first_percent":
             similarity_retain = torch.topk(indices, k=k, dim=-1, largest=False)[0][:, :, -1]
 
-    # create indices for zeroing
-    batch_idx = (
-        torch.arange(num_heads).unsqueeze(1).repeat(1, similarity_retain.size(1))
-    )
-    seq_idx = torch.arange(similarity_retain.size(1)).unsqueeze(0).repeat(num_heads, 1)
+        # create indices for zeroing
+        batch_idx = (
+            torch.arange(num_heads).unsqueeze(1).repeat(1, similarity_retain.size(1))
+        )
+        seq_idx = torch.arange(similarity_retain.size(1)).unsqueeze(0).repeat(num_heads, 1)
 
-    # zero the specified positions in similarity_cos
-    similarity_cos[batch_idx, seq_idx, similarity_retain] = 0
+        # zero the specified positions in similarity_cos
+        similarity_cos[batch_idx, seq_idx, similarity_retain] = 0
+
+    # torch.xpu.synchronize()
+    # st5 = time.perf_counter()
 
     return similarity_cos.mean(dim=1).softmax(dim=-1)
+    # res = similarity_cos.mean(dim=1).softmax(dim=-1)
+    # torch.xpu.synchronize()
+    # st6 = time.perf_counter()
+    # print(f"debug info 3 - Time cost: st2-st1, {st2-st1} s + st3-st2, {st3-st2} s + st4-st3, {st4-st3} s + st5-st4, {st5-st4} s + st6-st5, {st6-st5} s")
+    # return res
 
 
 #################################################################
